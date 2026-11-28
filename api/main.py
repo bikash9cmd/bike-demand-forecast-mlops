@@ -19,6 +19,7 @@ from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTEN
 from starlette.responses import Response
 from sqlalchemy import create_engine, text
 
+from cache import cache_get, cache_set, model_fingerprint, prediction_cache_key
 from db import build_db_url
 
 # ── Prometheus Metrics ────────────────────────────────────────────────────────
@@ -57,11 +58,13 @@ redis_client = redis.Redis(
 # ── Load Model ────────────────────────────────────────────────────────────────
 MODEL_PATH = Path("/app/models/depression_model.pkl")
 model = None
+model_id = None  # fingerprint of the loaded model file; part of every cache key
 
 def load_model():
-    global model
+    global model, model_id
     if MODEL_PATH.exists():
         model = joblib.load(MODEL_PATH)
+        model_id = model_fingerprint(MODEL_PATH)
         MODEL_VERSION.set(1)
         print(f"[INFO] Model loaded from {MODEL_PATH}")
     else:
@@ -181,11 +184,11 @@ def predict(data: PredictionInput, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=503, detail="Model not loaded. Run the training DAG first.")
 
     with LATENCY.labels(endpoint="/predict").time():
-        # Check Redis cache
-        cache_key = f"pred:{hash(str(data.dict()))}"
-        cached = redis_client.get(cache_key)
-        if cached:
-            result = json.loads(cached)
+        # Check Redis cache (keyed by input and model, so a reload never
+        # serves the previous model's results)
+        cache_key = prediction_cache_key(data.dict(), model_id)
+        result = cache_get(redis_client, cache_key)
+        if result:
             result["cached"] = True
             REQUEST_COUNT.labels(endpoint="/predict", method="POST", status="200").inc()
             return PredictionOutput(**result)
@@ -205,8 +208,8 @@ def predict(data: PredictionInput, background_tasks: BackgroundTasks):
             "cached": False,
         }
 
-        # Cache for 10 minutes
-        redis_client.setex(cache_key, 600, json.dumps(output))
+        # Cache for 10 minutes (best effort)
+        cache_set(redis_client, cache_key, output)
 
         # Async DB log
         background_tasks.add_task(log_prediction_to_db, data.dict(), label, prob)
